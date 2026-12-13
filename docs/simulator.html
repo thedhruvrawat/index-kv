@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Index-KV simulator: a back-of-the-envelope model</title>
+<meta name="description" content="An interactive back-of-the-envelope model of bytes moved and GPU pool admission for Index-KV. Not a measurement.">
+<meta name="author" content="Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <nav aria-label="Site">
+    <a class="brand" href="index.html">Index-KV</a>
+    <a href="blog.html">Blog post</a>
+    <a href="simulator.html" aria-current="page">Simulator</a>
+    <a href="https://github.com/thedhruvrawat/index-kv">Code on GitHub</a>
+  </nav>
+</header>
+<main id="main">
+  <h1>Index-KV simulator</h1>
+  <p class="subtitle"><span class="badge">Model</span> A back-of-the-envelope model, not a measurement.</p>
+  <p>Move the inputs to see how many bytes a request moves, how many requests fit in the GPU's KV pool, and when private selected views stop paying off against one shared whole prefix. Measured results from real runs sit in a separate panel below, labeled with their hardware.</p>
+
+  <div class="sim-grid">
+    <form class="controls" id="controls" aria-label="Simulator inputs" onsubmit="return false">
+      <fieldset>
+        <legend>Models</legend>
+        <div class="ctl">
+          <label for="target">Target model <output id="o-kt" for="target kt-custom"></output></label>
+          <select id="target">
+            <option value="56">Qwen2.5-Coder-7B (56 KiB/token)</option>
+            <option value="192">Qwen2.5-Coder-14B (192 KiB/token)</option>
+            <option value="256">Qwen2.5-Coder-32B (256 KiB/token)</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        <div class="ctl" id="kt-custom-wrap" hidden>
+          <label for="kt-custom">Custom target KV (KiB per token)</label>
+          <input type="number" id="kt-custom" min="1" max="4096" step="1" value="128">
+        </div>
+        <div class="ctl">
+          <label for="draft">Draft model</label>
+          <select id="draft">
+            <option value="0">None (symbol index or retrieval)</option>
+            <option value="28" selected>Qwen2.5-Coder-1.5B (28 KiB/token)</option>
+          </select>
+          <div class="hint">The draft reads its own cached copy of the whole context for every request.</div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Context and selection</legend>
+        <div class="ctl">
+          <label for="len">Context length <output id="o-len" for="len"></output></label>
+          <input type="range" id="len" min="4" max="128" step="1" value="36">
+        </div>
+        <div class="ctl">
+          <label for="budget"><span>Page budget <em>b</em></span> <output id="o-budget" for="budget"></output></label>
+          <input type="range" id="budget" min="1" max="50" step="1" value="10">
+        </div>
+        <div class="ctl">
+          <label for="prefix">Prompt prefix (tokens, assumption) <output id="o-prefix" for="prefix"></output></label>
+          <input type="range" id="prefix" min="0" max="2048" step="32" value="128">
+          <div class="hint">The fixed region is the prompt prefix, the first context page and the last 512 context tokens. <span id="o-fixed"></span></div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Hardware</legend>
+        <div class="ctl">
+          <label for="pool">GPU KV pool <output id="o-pool" for="pool"></output></label>
+          <input type="range" id="pool" min="1" max="40" step="0.1" value="4.1">
+        </div>
+        <div class="ctl">
+          <label for="bw">Host-to-GPU bandwidth <output id="o-bw" for="bw"></output></label>
+          <input type="range" id="bw" min="1" max="64" step="1" value="20">
+        </div>
+        <div class="ctl">
+          <label for="host">Host buffer for whole contexts <output id="o-host" for="host"></output></label>
+          <input type="range" id="host" min="8" max="1024" step="8" value="56">
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Workload</legend>
+        <div class="ctl">
+          <label for="ctx">Distinct concurrent contexts <output id="o-ctx" for="ctx"></output></label>
+          <input type="range" id="ctx" min="1" max="64" step="1" value="12">
+        </div>
+        <div class="ctl">
+          <label for="rpc"><span>Requests per context, <em>m</em></span> <output id="o-rpc" for="rpc"></output></label>
+          <input type="range" id="rpc" min="1" max="32" step="1" value="2">
+        </div>
+        <div class="ctl">
+          <label for="stored">Stored contexts <output id="o-stored" for="stored"></output></label>
+          <input type="range" id="stored" min="1" max="256" step="1" value="24">
+        </div>
+      </fieldset>
+    </form>
+
+    <section aria-labelledby="out-h">
+      <h2 id="out-h" style="margin-top:0">Model outputs</h2>
+      <div class="outputs" id="outputs" aria-live="polite"></div>
+      <div class="flag" id="flag-host" role="alert" hidden></div>
+      <div class="flag" id="flag-cross" hidden></div>
+
+      <div class="panel">
+        <h2>The context's pages</h2>
+        <svg class="chart" id="strip" role="img" aria-label=""></svg>
+        <div class="legend">
+          <span><span class="sw" style="background:var(--s2)"></span>Fixed region</span>
+          <span><span class="sw" style="background:var(--s1)"></span>Selected pages (illustrative)</span>
+          <span><span class="sw" style="background:var(--surface-2);border:1px solid var(--rule)"></span>Stays on NVMe</span>
+        </div>
+        <p class="byline">Each cell is one 64-token page. The selected set is a fixed pseudo-random pattern for illustration. Real selectors pick pages by content.</p>
+      </div>
+
+      <div class="panel">
+        <h2>The GPU KV pool</h2>
+        <svg class="chart" id="poolbar" role="img" aria-label=""></svg>
+        <p class="byline" id="pool-note"></p>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel" aria-labelledby="meas-h">
+    <h2 id="meas-h"><span class="badge">Measured</span> Points from real runs</h2>
+    <p>These are hardware measurements, not model outputs. The A30 rows used page lists computed beforehand, so they exclude the selector's time. The A100 row includes the draft. Loading 10% of pages costs about 4-5 exact-match points for Qwen2.5-Coder targets, and the <a href="blog.html">blog post</a> lists every caveat. The model above has no compute or question tokens, so it predicts more resident views than the measured 15.5.</p>
+    <div class="table-wrap"><table id="measured"><thead><tr><th>Hardware and setup</th><th>Measurement</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="panel prose" style="margin-left:0" aria-labelledby="as-h">
+    <h2 id="as-h">What the model assumes</h2>
+    <ul>
+      <li>No compute time. Prefill, decode and the draft's generation of 8 tokens cost nothing here. The measured end-to-end results show that the draft's time decides the 7B idle case.</li>
+      <li>One link. Every byte crosses a single host-to-GPU link at the set bandwidth, with no overlap and no NVMe read time.</li>
+      <li>No locality. Each request loads its own view. No page is shared or cached across requests.</li>
+      <li>No question tokens. A view holds only the fixed region and the selected pages.</li>
+      <li>The draft's weights and its own KV pool are not counted against the target's pool.</li>
+      <li>KV sizes use bf16 KV per token, and a GiB is 2<sup>30</sup> bytes. Bandwidth is in GB/s of 10<sup>9</sup> bytes.</li>
+      <li>The ratio rho = <em>b</em> + <em>f</em> + <em>k</em><sub>D</sub>/<em>k</em><sub>T</sub> counts the bytes a request moves against the whole context. Here <em>f</em> is the fixed region's share, and <em>k</em><sub>D</sub> and <em>k</em><sub>T</sub> are the draft's and the target's KV per token. The model applies <em>b</em> to the pages outside the fixed region.</li>
+      <li>Private views use less pool memory than one shared whole prefix only while <em>m</em>(<em>b</em> + <em>f</em>) &lt; 1, where <em>m</em> is the number of requests per context.</li>
+    </ul>
+    <p>Read the <a href="blog.html">blog post</a> for the measured results and their caveats.</p>
+  </section>
+</main>
+<footer class="site-footer">
+  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
+</footer>
+<script src="assets/data.js"></script>
+<script src="assets/model.js"></script>
+<script src="assets/sim.js"></script>
+</body>
+</html>
