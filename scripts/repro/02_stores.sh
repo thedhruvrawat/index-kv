@@ -8,7 +8,7 @@
 # /dev/shm: not used.
 # Disk: 7B ~300 GB, 1.5B ~150 GB, 3B ~190 GB (KV per token: 56 / 28 / 36 KiB in bf16). ~3-4 GPU-hours on an A30.
 # VLLM_STORES=1 builds the 7B stores with vLLM instead (e0v; needed for AWQ models, see 10 and 11). Both writers give
-# the same layout; on 3 contexts the vLLM-built pages matched the HF ones (layer 0 identical, median page cosine >= 0.9989).
+# the same layout; on 3 contexts the vLLM-built pages matched the HF ones (layer 0 identical; at every fourth layer the minimum page cosine was 0.988-0.995 for keys and 0.908-0.937 for values).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 source scripts/lca_env.sh                  # the system prompt is part of every store's fixed region

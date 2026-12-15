@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 09 Contexts larger than the GPU (and the host buffers): Long Code Arena large_context, contexts <= 120K tokens.
 # Quality (HF, 7B, 10%): full cache vs the 1.5B draft (48 tokens), tail (keep the newest 10% = truncation), BM25 pages,
-# random -> R/analysis/lcalarge_em_report.txt.
+# random -> R/analysis/lcalarge_em_report.txt and, split at 97K tokens, R/analysis/lcalarge_by_length.txt.
 # Serving (vLLM, every engine a 4.8 GiB pool, one 85K-token request fits): our 10% pages on all 81 contexts (232
 # requests); whole-context modes only on the 31 contexts <= 85K (88 requests), whose KV (111 GiB) exceeds the 56 GiB host
 # buffers, in round-robin order (the worst case for an LRU host tier) -> R/e8_large2, R/e9_large2.
@@ -21,6 +21,33 @@ $PY experiments/e3_fidelity.py --max-doc-tokens 120000 --data data/lca_large --m
     --budgets 0.1 --arms d15_attn,tail,bm25_pages,random --draft-prefix d15 --draft-scores $DS
 $PY scripts/analyze_lcb.py --runs $R --metric em --name lcalarge_em --title "Long Code Arena large contexts (<= 120K tokens), 7B reader, 1.5B draft" \
     --glob "lcalarge7b/inproject/fidelity.jsonl" --block-glob none
+# by context length: <= 97K tokens (fits vLLM's ~97K-token pool on the A30) vs longer; 10% arms minus full, paired
+$PY - $L7/inproject/fidelity.jsonl $L7/prefill_summary.jsonl <<'PY' | tee $R/analysis/lcalarge_by_length.txt
+import json, sys
+from pathlib import Path
+sys.path.insert(0, ".")
+from experiments.report import ci
+rows = [json.loads(l) for l in open(sys.argv[1])]
+L = {}
+for p in sys.argv[2:]:
+    for l in open(p):
+        m = json.loads(l); L[m["doc_id"]] = m["L"]
+t = {}
+for r in rows:
+    if r.get("positions", "true") == "true":
+        t.setdefault((r["arm"], r["budget"]), {})[r["qid"]] = r
+F = t[("full", 1.0)]
+for name, keep in (("contexts <= 97K tokens", lambda d: L[d] <= 97000), ("contexts > 97K tokens", lambda d: L[d] > 97000)):
+    qs = [q for q, r in F.items() if keep(r["doc_id"])]
+    cells = [f"full {100 * sum(F[q]['em'] for q in qs) / len(qs):.1f}"]
+    for arm in ("d15_attn", "tail", "bm25_pages", "random"):
+        x = t.get((arm, 0.1), {})
+        qa = [q for q in qs if q in x]
+        if qa:
+            m, lo, hi = ci([x[q]["em"] - F[q]["em"] for q in qa], [F[q]["doc_id"] for q in qa])
+            cells.append(f"{arm} {100 * sum(x[q]['em'] for q in qa) / len(qa):.1f} ({100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}])")
+    print(f"{name} ({len(qs)} q): " + "; ".join(cells))
+PY
 
 D=$R/e8_large2; rm -rf $D
 for m in sparse text; do

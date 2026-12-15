@@ -5,7 +5,7 @@
 # own decision for one step, not task success). Budgets 10 / 20 / 30 / 50% of the history's pages.
 #   arms: d15g8_attn (1.5B draft, 8 tokens), d15_attn (1.5B draft, 96 tokens), snapkv_pages (resident reference),
 #   bm25_pages (query = last two messages), tail (recency), obsmask (observation masking), random,
-#   Qwen3-Embedding-8B pages and + Qwen3-Reranker-8B.
+#   Qwen3-Embedding-0.6B pages (embed2_pages), Qwen3-Embedding-8B pages and + Qwen3-Reranker-8B.
 # Output: R/analysis/agent_report.txt. The 14B target version is in 10_larger_targets.sh.
 # Needs: data/agent (01); GPU >= 24 GB (A30 measured); host RAM >= 64 GB; /dev/shm: not used; disk ~130 GB (7B stores)
 # + ~65 GB (1.5B); ~6-8 GPU-hours.
@@ -24,7 +24,8 @@ E3="$PY experiments/e3_fidelity.py --max-doc-tokens 48000 --data data/agent --mo
 QA="Given the latest steps of a software-engineering agent, retrieve the parts of its history needed for its next action"
 $E3 --arms d15_attn,tail,bm25_pages,snapkv_pages,random --draft-prefix d15 --draft-scores $A15/act/draft_scores.jsonl
 $E3 --arms d15g8_attn --given d15g8_attn=$A15/act_g8/draft_scores.jsonl:attn_order
-$E3 --arms obsmask
+$E3 --arms obsmask,embed2_pages --embed2-query-prompt "Instruct: $QA
+Query: "
 $PY scripts/embed_orders.py --data data/agent --stores $A7/kv --max-doc-tokens 48000 --embed-model Qwen/Qwen3-Embedding-8B \
     --query-prompt "Instruct: $QA
 Query: " --reranker Qwen/Qwen3-Reranker-8B --instruction "$QA" --rerank-top 100 --rerank-max-len 1024 --rerank-batch 8 \

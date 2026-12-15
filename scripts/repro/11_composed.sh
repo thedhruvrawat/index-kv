@@ -11,7 +11,8 @@
 #   32B AWQ      the 14B set minus its largest context (22 requests): their whole KV must fit the offload buffer
 #   Qwen3-32B    the same 22 requests (non-thinking mode, Qwen3's YaRN recipe), same 1.5B Qwen2.5-Coder draft
 # Outputs per target under R/e11_<t>/: composed_b{10,20}/ and offload_latency/, offload_fresh_{0,1,2}/ (serving.jsonl,
-# burst_summary.jsonl), *.peak.txt (MiB), pools.txt; summary in R/e11_summary.txt.
+# burst_summary.jsonl), *.peak.txt (MiB), pools.txt; summary in R/e11_summary.txt (idle TTFT, burst req/s, and for
+# Figure 8 the median draft / selection / target stage times and the overlap of the chosen pages with the HF orders).
 # Needs: one NVIDIA A100 40 GB (measured: A100-PCIE 40 GB); vLLM env (00); R/lca15b_g8/draft_scores.jsonl (03, HF orders:
 # they define the request set and give the page-overlap check); /dev/shm >= 100 GiB for the 32B baselines (the measured
 # machine had 126 GiB; populating 106 GiB failed there) and enough host RAM for the pinned stores on top; disk ~250 GB.
@@ -121,6 +122,13 @@ for t in sys.argv[2:]:
                if r.get("pass_", "latency") == "latency" and "ttft_s" in r]
         if lat:
             print(f"{t:4s} {name:16s} idle TTFT p50 {np.median(lat):.3f} s (n={len(lat)})")
+        if name.startswith("composed"):      # Figure 8 stage times and the page overlap with the offline (HF) orders
+            st = [r for r in rows(D / name, "composed.jsonl") if r.get("pass_") == "latency" and "draft_s" in r]
+            if st:
+                med = lambda k: np.median([r[k] for r in st])
+                ov = [r["overlap_hf"] for r in st if r.get("overlap_hf") is not None]
+                print(f"{t:4s} {name:16s} stages p50: draft {med('draft_s'):.3f} s, selection {1000 * med('select_s'):.1f} ms, "
+                      f"target {med('target_ttft_s'):.3f} s; pages shared with the HF orders {100 * np.mean(ov) if ov else float('nan'):.1f}%")
     for name in ("composed_b10", "composed_b20", "offload_fresh_0", "offload_fresh_1", "offload_fresh_2"):
         b = [r.get("req_per_s") for r in rows(D / name, "burst_summary.jsonl")]
         if b:
