@@ -87,7 +87,8 @@ def main():
     docs = [d for d in a.docs.split(",") if d] or ds.doc_ids()
     for doc_id in docs:
         sdir = Path(a.stores) / doc_id
-        if not (sdir / "meta.json").exists() or not ds.has_index(doc_id):
+        has_index = ds.has_index(doc_id)     # the text compressors (lingua, longlingua) only need the page count
+        if not (sdir / "meta.json").exists() or not (has_index or set(arms) <= {"lingua", "longlingua"}):
             continue
         qs = ds.questions(doc_id, a.subset or None)
         qs = qs[: a.limit_q] if a.limit_q else qs
@@ -96,15 +97,20 @@ def main():
         lay = st.layout
         text = ds.doc_text(doc_id)
         fixed = fixed_pages(lay, a.tail)
-        index = Index(ds.index(doc_id))
-        prov = Provenance(index.entries, read_jsonl(Path(a.prov_dir) / f"{doc_id}.jsonl"))
-        router = LexicalRouter(); router.prepare(index)
+        index = prov = router = None
+        if has_index:
+            index = Index(ds.index(doc_id))
+            prov = Provenance(index.entries, read_jsonl(Path(a.prov_dir) / f"{doc_id}.jsonl"))
+            router = LexicalRouter(); router.prepare(index)
         full = st.cache_for_pages(range(lay.n_pages), model.dtype, a.device)[0] if any(x.startswith("kv") for x in arms) else None
         print(f"[{doc_id}] {len(qs)} q", flush=True)
         lingua_ctx = {}                      # budget -> compressed document text (one compression per document and rate)
         for q in qs:
-            ranked, _ = router.rank(q["question"], hierarchical=not a.flat)
-            ordered = order_index(lay, ranked, prov, "precise+refined")
+            if router is not None:
+                ranked, _ = router.rank(q["question"], hierarchical=not a.flat)
+                ordered = order_index(lay, ranked, prov, "precise+refined")
+            else:                            # no index: document pages in order (only their count is used)
+                ranked, ordered = [], [g for g in range(lay.n_prefix_pages, lay.n_pages) if lay.page_char_range(g) is not None]
             for b in budgets:
                 pages, var = fill(fixed, ordered, variable_budget(lay, b))
                 doc_pages = [g for g in pages if lay.page_char_range(g) is not None]
