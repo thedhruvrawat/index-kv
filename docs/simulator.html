@@ -87,7 +87,7 @@
           <input type="range" id="ctx" min="1" max="64" step="1" value="12">
         </div>
         <div class="ctl">
-          <label for="rpc"><span>Requests per context, <em>m</em></span> <output id="o-rpc" for="rpc"></output></label>
+          <label for="rpc"><span>Requests per context, <em>k</em></span> <output id="o-rpc" for="rpc"></output></label>
           <input type="range" id="rpc" min="1" max="32" step="1" value="2">
         </div>
         <div class="ctl">
@@ -109,7 +109,7 @@
         <div class="legend">
           <span><span class="sw" style="background:var(--s2)"></span>Fixed region</span>
           <span><span class="sw" style="background:var(--s1)"></span>Selected pages (illustrative)</span>
-          <span><span class="sw" style="background:var(--surface-2);border:1px solid var(--rule)"></span>Stays on NVMe</span>
+          <span><span class="sw" style="background:var(--surface-2);border:1px solid var(--rule)"></span>Stays in storage</span>
         </div>
         <p class="byline">Each cell is one 64-token page. The selected set is a fixed pseudo-random pattern for illustration. Real selectors pick pages by content.</p>
       </div>
@@ -124,27 +124,27 @@
 
   <section class="panel" aria-labelledby="meas-h">
     <h2 id="meas-h"><span class="badge">Measured</span> Points from real runs</h2>
-    <p>These are hardware measurements, not model outputs. The A30 rows used page lists computed beforehand, so they exclude the selector's time. The A100 row includes the draft. Loading 10% of pages costs about 4-5 exact-match points for Qwen2.5-Coder targets, and the <a href="blog.html">blog post</a> lists every caveat. The model above has no compute or question tokens, so it predicts more resident views than the measured 15.5.</p>
+    <p>These are hardware measurements from our report, not model outputs. The A100 rows include the draft and page selection. The A30 rows use precomputed page lists, so they exclude selection. The <a href="blog.html">blog post</a> gives the setup and the quality results. The model above has no compute or question tokens, so it predicts more resident views than the measured 15.5.</p>
     <div class="table-wrap"><table id="measured"><thead><tr><th>Hardware and setup</th><th>Measurement</th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section class="panel prose" style="margin-left:0" aria-labelledby="as-h">
     <h2 id="as-h">What the model assumes</h2>
     <ul>
-      <li>No compute time. Prefill, decode and the draft's generation of 8 tokens cost nothing here. The measured end-to-end results show that the draft's time decides the 7B idle case.</li>
+      <li>No compute time. Prefill, decode and the draft's generation of eight tokens cost nothing here. On the A100 the draft took 0.28-0.32 s per request, which the target's savings must cover at idle.</li>
       <li>One link. Every byte crosses a single host-to-GPU link at the set bandwidth, with no overlap and no NVMe read time.</li>
       <li>No locality. Each request loads its own view. No page is shared or cached across requests.</li>
       <li>No question tokens. A view holds only the fixed region and the selected pages.</li>
       <li>The draft's weights and its own KV pool are not counted against the target's pool.</li>
-      <li>KV sizes use bf16 KV per token, and a GiB is 2<sup>30</sup> bytes. Bandwidth is in GB/s of 10<sup>9</sup> bytes.</li>
+      <li>KV sizes are in KiB per token, and a GiB is 2<sup>30</sup> bytes. Bandwidth is in GB/s of 10<sup>9</sup> bytes.</li>
       <li>The ratio rho = <em>b</em> + <em>f</em> + <em>k</em><sub>D</sub>/<em>k</em><sub>T</sub> counts the bytes a request moves against the whole context. Here <em>f</em> is the fixed region's share, and <em>k</em><sub>D</sub> and <em>k</em><sub>T</sub> are the draft's and the target's KV per token. The model applies <em>b</em> to the pages outside the fixed region.</li>
-      <li>Private views use less pool memory than one shared whole prefix only while <em>m</em>(<em>b</em> + <em>f</em>) &lt; 1, where <em>m</em> is the number of requests per context.</li>
+      <li>Private views use less pool memory than one shared whole prefix only while <em>k</em>(<em>b</em> + <em>f</em>) &lt; 1, where <em>k</em> is the number of requests per context. This leaves out the draft pool and the question and answer KV, and it does not by itself predict throughput, since a shared GPU prefix also avoids a restore.</li>
     </ul>
     <p>Read the <a href="blog.html">blog post</a> for the measured results and their caveats.</p>
   </section>
 </main>
 <footer class="site-footer">
-  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
+  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim, University of Michigan. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
 </footer>
 <script src="assets/data.js"></script>
 <script src="assets/model.js"></script>

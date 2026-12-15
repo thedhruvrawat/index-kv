@@ -49,7 +49,7 @@
       var cls = state[i] === 2 ? "f2" : state[i] === 1 ? "f1" : "fs";
       el("rect", { x: (i % cols) * cell, y: Math.floor(i / cols) * cell, width: cell - gap, height: cell - gap, rx: 1.5, class: cls }, svg);
     }
-    svg.setAttribute("aria-label", "Illustration of " + r.nPages + " context pages: " + r.fixedCtxPages + " in the fixed region and " + r.selPages + " selected; the rest stay on NVMe.");
+    svg.setAttribute("aria-label", "Illustration of " + r.nPages + " context pages: " + r.fixedCtxPages + " in the fixed region and " + r.selPages + " selected; the rest stay in storage.");
   }
 
   function drawPool(p, r) {
@@ -111,7 +111,7 @@
     if (r.hostOverflow) {
       fh.hidden = false;
       fh.innerHTML = "<strong>Stored contexts exceed the host buffer.</strong> " + p.storedContexts + " whole contexts need " + gib(r.hostWholeGiB) +
-        " of host memory against " + p.hostGiB + " GiB. A whole-context host tier must evict, and a request whose context was evicted falls back to recompute. The page store stays on NVMe and still serves selected pages." +
+        " of host memory against " + p.hostGiB + " GiB. A whole-context host tier must evict, and a request whose context was evicted falls back to recompute. The page store stays in storage and still serves selected pages." +
         (p.kDraft ? " The draft's stores add " + gib(r.hostDraftGiB) + "." : "");
     } else {
       fh.hidden = true;

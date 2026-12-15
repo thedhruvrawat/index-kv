@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Everything Everywhere, Not All at Once: the Index-KV blog post</title>
-<meta name="description" content="How Index-KV loads only the KV pages a request needs from a persistent cache of a shared long context, and where it does and does not pay.">
+<meta name="description" content="Index-KV stores a full prefill as KV pages and lets a small draft model choose which pages the target loads for each request.">
 <meta name="author" content="Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -21,33 +21,56 @@
 <main id="main">
 <article class="prose">
   <h1>Everything Everywhere, Not All at Once</h1>
-  <p class="subtitle">Loading only the KV pages a request needs from a persistent cache of a shared long context</p>
-  <p class="byline">Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim, University of Michigan. December 2026</p>
+  <p class="subtitle">Index-guided selection over a persistent KV cache</p>
+  <p class="byline">Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim, University of Michigan</p>
+  <p>This post walks through our report, <a href="https://github.com/thedhruvrawat/index-kv"><cite>Everything Everywhere, Not All at Once: Index-Guided Selection over a Persistent KV Cache</cite></a>. The code and the reproduction steps are in the same repository.</p>
 
   <div class="summary-box">
-    <p><strong>Short version.</strong> Index-KV keeps the KV cache of a shared long context as 64-token pages on NVMe. For each request, a selector names the pages it needs before the target model reads any KV, and the loader moves only those pages to the GPU. Given the page lists, a 4.1 GiB pool holds 15.5 requests instead of 2.1 whole contexts. Measured end to end with a 1.5B draft model choosing the pages on the same A100, the system beats vLLM's native CPU offload at about equal device memory for 14B and 32B targets, both at idle and in bursts. At 7B it wins bursts but loses at idle. The price is quality. Loading 10% of the pages costs about 4-5 exact-match points on code completion.</p>
+    <p><strong>The headline.</strong> On Long Code Arena with Qwen2.5-Coder-14B, Qwen2.5-Coder-32B and Qwen3-32B on one A100, a 20% page budget cuts median idle time to first token (TTFT) by 17&ndash;25% and raises burst throughput by 33&ndash;43% over vLLM CPU offloading at comparable GPU memory use. These timings include the cost of selection. Across 291 questions, exact match changes by &minus;2.4 to +2.1 percentage points, and no change is statistically significant.</p>
   </div>
 
-  <h2>The problem is admission</h2>
-  <p>A coding agent sends many requests over the same repository. Each request starts with the same long prefix and adds a short question or the agent's latest step.</p>
-  <p>Serving engines treat that prefix as one unit. Prefix caching keeps its KV cache on the GPU. Host tiers such as vLLM's native CPU offload and SGLang's HiCache copy the whole thing back from host memory when a request needs it. Either way, every running request holds its whole context in the GPU's KV pool while it runs.</p>
-  <p>The sizes add up fast. With bf16 KV, Qwen2.5-Coder-7B stores 56 KiB per token, the 14B 192 KiB and the 32B 256 KiB. A 36K-token context is 1.9 GiB of KV at 7B, 6.6 GiB at 14B and 8.8 GiB at 32B. A 4.1 GiB pool therefore holds about two whole 7B contexts at once. The rest wait.</p>
-  <p>Index-KV bets that a request needs a small part of the context, and that something cheap can name that part before the target model runs. If that holds, each request carries a small private view of the context instead of all of it, and many more requests fit at once.</p>
+  <figure>
+    <div id="fig-speedup"></div>
+    <figcaption>Figure 1. Long Code Arena on one 40 GB A100, including selection. Idle TTFT ratios are vLLM offload divided by Index-KV, and throughput ratios are Index-KV divided by vLLM offload. Above 1 favors Index-KV. The exact-match changes on 291 questions are &minus;2.4, &minus;1.7 and +2.1 points at 20% for 14B, 32B and Qwen3-32B, none significant, and &minus;4.8, &minus;4.5 and +2.1 at 10%, where the first two are significant.</figcaption>
+  </figure>
 
+  <p>Completing a single line of code can require loading gigabytes of cached key&ndash;value (KV) state onto the GPU. Index-KV prefills each context once and stores the KV as 64-token pages in host memory or on NVMe. For each request it picks the pages to load before the target model reads any of them. A small draft model generates eight tokens, and the target loads the pages those tokens attend to most, plus a small fixed region. Draft attention works best when relevance is implicit in code or agent state. Retrieval suffices when a request describes what it needs.</p>
+  <p>Three findings carry the work.</p>
+  <ul>
+    <li>At a 10% budget, the draft preserves the next tool call in 37.5% of agent steps, against 10.6% for the best retriever. Given function descriptions, a symbol index reproduces 66.2% of functions, against 60.8% for the draft.</li>
+    <li>At a 10% budget, keeping original positions in vLLM and rotating keys to compact positions in SGLang each reproduce 71.9% of 57 RepoQA functions. Compaction alone yields 10.5%.</li>
+    <li>At a 20% budget, Index-KV cuts median idle TTFT by 17&ndash;25% and raises burst throughput by 33&ndash;43% over vLLM CPU offloading, selection included.</li>
+  </ul>
+
+  <h2>Why the GPU fills up</h2>
+  <p>A coding assistant may revisit the same repository across many tasks, while the requests it serves at any moment span several repositories. Caching each repository saves repeated prefill, but the GPU still needs room for every active context. For a 36K-token context, the KV cache of Qwen2.5-Coder takes 1.9 GiB at 7B, 6.6 GiB at 14B and 8.8 GiB at 32B.</p>
+  <p>Prefix caching lets requests with identical initial tokens share one copy of their KV on the GPU. A host memory tier keeps more contexts and restores them on demand. Both save the cost of recomputing a prefix. When requests span many distinct prefixes, though, each active prefix still takes space in the KV pool, and the pool fills after a few requests.</p>
+  <p>Copying is fast. Our A30 moves 19.5&ndash;20.3 GB/s from pinned host memory, enough to copy a 2 GB cache in about 0.1 s. Space is the limit. A 4.1 GiB pool holds only 2.1 full contexts on average at 7B. With a 10% page budget and the fixed region, it holds 15.5 selected views.</p>
   <figure>
     <div id="fig-admission"></div>
-    <figcaption>Figure 1. Requests resident in a 4.1 GiB KV pool. Measured on one NVIDIA A30 24 GB with vLLM 0.30 and Qwen2.5-Coder-7B, 24 requests over 24 contexts of up to 48K tokens, with page lists computed beforehand. The selector's own cost is not part of this figure.</figcaption>
+    <figcaption>Figure 2. Mean number of requests resident in a 4.1 GiB vLLM pool. 24 Long Code Arena requests, Qwen2.5-Coder-7B, one A30. A view holds the selected pages and the fixed region.</figcaption>
+  </figure>
+
+  <h3>Agents re-read the same repositories</h3>
+  <p>We studied 1,500 OpenHands trajectories from the SWE-Hero dataset, covering 468 repositories and 76.3M prefilled tokens. File views account for 21% of prefilled tokens. Other tool outputs, including some file contents, account for 34%. Within one trajectory, repeated reads are only 9.5% of file-view tokens. Across tasks on the same repository, however, 41.1% of viewed lines match content seen before. Across attempts at the same issue, the overlap reaches 75%. The share of viewed lines covered by a repository's earlier tasks rises from 16.5% after one task to 44.2% after at least 100. These overlaps motivate reuse across tasks.</p>
+  <figure>
+    <div id="fig-reuse"></div>
+    <figcaption>Figure 3. Share of file lines seen before, within a run, across tasks on the same repository (matched by file position or by content), and across attempts at the same issue. 1,500 OpenHands trajectories.</figcaption>
+  </figure>
+
+  <h3>Why the selector needs context</h3>
+  <p>Could the target rank pages from the question and compact key summaries alone? We varied two inputs to the ranking on NarrativeQA. With queries computed from the question and the fixed region, accuracy was 18.7% using per-page key minima and maxima and 23.0% using exact keys. Giving the question access to the full context raised these to 26.3% and 31.6%. Restricting the queries' context cost about eight points, against five for summarizing the keys. A 3B draft that read its own full context reached 29.7%. That result motivates the draft as the selector.</p>
+  <figure>
+    <div id="fig-diagnostic"></div>
+    <figcaption>Figure 4. How context affects page selection. NarrativeQA, 209 questions, Llama-3.1-8B, one A30, 10% budget. The dashed line is the whole context at 34.4.</figcaption>
   </figure>
 
   <h2>The design</h2>
-  <p>There are two phases. Once per context, the target model prefills the whole context and writes its KV cache to NVMe as 64-token pages. A page is one vLLM block. Each page keeps the position it had in the original context, so its keys are already rotated for that position.</p>
-  <p>Per request, a selector returns a ranked list of pages. The loader always adds a small fixed region, made of the prompt prefix, the first context page and the last 512 context tokens. That region is about 2% of a 36K-token context. The budget <em>b</em> is the share of the remaining context pages that the request may load, so a 10% request reads the fixed region plus a tenth of the other pages.</p>
-  <p>In vLLM 0.30, a KV connector writes them into the request's blocks, and a small patch adds a RoPE offset so that the question tokens sit at their true positions after the full context. In SGLang 0.5.23, the pages enter through the HiCache storage interface with no engine change. There they sit at compact positions, and the loader re-rotates their keys to match.</p>
-
+  <p>Index-KV separates the work done once per context from the work done for each request. The store keeps a full prefill. A selector chooses pages for the request, and a loader places them in the serving engine.</p>
   <figure class="wide">
 <svg class="diagram" viewBox="0 0 760 280" role="img" aria-labelledby="dgm-title dgm-desc" xmlns="http://www.w3.org/2000/svg">
   <title id="dgm-title">Index-KV overview</title>
-  <desc id="dgm-desc">Offline, each shared context is prefilled once and stored as 64-token KV pages at their original positions on NVMe. Per request, a selector names pages before the target reads any KV, and the loader moves only those pages plus a small fixed region into vLLM or SGLang.</desc>
+  <desc id="dgm-desc">Offline, the target and the draft each prefill a shared context once and store its KV as 64-token pages at their original positions in host memory or on NVMe. Per request, a selector chooses pages before the target reads any of its stored KV, and the loader moves only those pages plus a small fixed region into vLLM or SGLang.</desc>
   <defs>
     <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" class="arrowhead"/>
@@ -59,10 +82,10 @@
   <text x="110" y="78" font-size="12" text-anchor="middle" class="t2">repository or agent history</text>
   <rect x="280" y="32" width="200" height="64" rx="8" class="box"/>
   <text x="380" y="58" font-size="14" text-anchor="middle" font-weight="600">Prefill once</text>
-  <text x="380" y="78" font-size="12" text-anchor="middle" class="t2">target model, full context</text>
+  <text x="380" y="78" font-size="12" text-anchor="middle" class="t2">target and draft, full context</text>
   <rect x="550" y="32" width="200" height="64" rx="8" class="box-hi"/>
-  <text x="650" y="58" font-size="14" text-anchor="middle" font-weight="600">Page store (NVMe)</text>
-  <text x="650" y="78" font-size="12" text-anchor="middle" class="t2">64-token pages, true positions</text>
+  <text x="650" y="58" font-size="14" text-anchor="middle" font-weight="600">Page store</text>
+  <text x="650" y="78" font-size="12" text-anchor="middle" class="t2">host memory or NVMe</text>
   <line x1="210" y1="64" x2="276" y2="64" class="arrow" marker-end="url(#ah)"/>
   <line x1="480" y1="64" x2="546" y2="64" class="arrow" marker-end="url(#ah)"/>
   <text x="10" y="150" font-size="13" class="t2">Per request</text>
@@ -71,11 +94,11 @@
   <text x="90" y="218" font-size="12" text-anchor="middle" class="t2">question or next step</text>
   <rect x="205" y="162" width="170" height="80" rx="8" class="box-hi"/>
   <text x="290" y="188" font-size="14" text-anchor="middle" font-weight="600">Selector</text>
-  <text x="290" y="207" font-size="12" text-anchor="middle" class="t2">draft model, symbol</text>
-  <text x="290" y="223" font-size="12" text-anchor="middle" class="t2">index or retrieval</text>
+  <text x="290" y="207" font-size="12" text-anchor="middle" class="t2">draft, symbol index,</text>
+  <text x="290" y="223" font-size="12" text-anchor="middle" class="t2">or text retrieval</text>
   <rect x="410" y="162" width="160" height="80" rx="8" class="box-hi"/>
   <text x="490" y="188" font-size="14" text-anchor="middle" font-weight="600">Loader</text>
-  <text x="490" y="207" font-size="12" text-anchor="middle" class="t2">named pages plus</text>
+  <text x="490" y="207" font-size="12" text-anchor="middle" class="t2">selected pages plus</text>
   <text x="490" y="223" font-size="12" text-anchor="middle" class="t2">fixed region only</text>
   <rect x="605" y="162" width="145" height="80" rx="8" class="box"/>
   <text x="677" y="198" font-size="14" text-anchor="middle" font-weight="600">Engine</text>
@@ -84,121 +107,122 @@
   <line x1="375" y1="202" x2="406" y2="202" class="arrow" marker-end="url(#ah)"/>
   <line x1="570" y1="202" x2="601" y2="202" class="arrow" marker-end="url(#ah)"/>
   <path d="M650 96 L650 130 L490 130 L490 158" class="arrow" marker-end="url(#ah)"/>
-  <text x="572" y="124" font-size="11" text-anchor="middle" class="t2">read only named pages</text>
-  <text x="290" y="266" font-size="11" text-anchor="middle" class="t2">chooses pages before the target reads any KV</text>
+  <text x="572" y="124" font-size="11" text-anchor="middle" class="t2">read only selected pages</text>
+  <text x="290" y="266" font-size="11" text-anchor="middle" class="t2">chooses pages before the target reads its stored KV</text>
 </svg>
-
-    <figcaption>Figure 2. Overview. The page store is written once. The selector runs before the target reads any KV, which lets the loader read only the named pages from NVMe.</figcaption>
+    <figcaption>Figure 5. Overview. The target and the draft each prefill the context once and store their KV. At request time a selector chooses target pages, and the loader moves only those pages and the fixed region. vLLM keeps the original positions. SGLang compacts the positions and rotates the keys to match.</figcaption>
   </figure>
+  <p><strong>Page store.</strong> Each 64-token page matches one vLLM block. Keys are stored after rotary position embeddings (RoPE) at their original positions. A page holds KV for all layers contiguously, so one read fetches it (3.5 MiB at 7B). Every request also loads a fixed region made of the prompt prefix, the first context page and the final 512 context tokens. Its share <em>f</em> is about 2% for a 36K-token context. The budget <em>b</em> is the extra fraction of context pages the selector may choose.</p>
+  <p>We build stores with Hugging Face Transformers or directly in vLLM, whose save mode also covers 4-bit AWQ models. Across every fourth layer of three 7B contexts, the minimum pagewise cosine similarity between the two stores was 0.988&ndash;0.995 for keys and 0.908&ndash;0.937 for values. At 14B, loading the full store and recomputing the context gave identical exact-match scores on 152 questions.</p>
+  <p><strong>Draft selection.</strong> The draft and the target tokenize the context identically, so their page boundaries coincide. The draft loads its own full cache and generates eight tokens. We sum the attention these tokens give each page across all heads and layers, and take the top pages within the budget. This builds on earlier draft-based approximate inference. Here the scores decide which parts of an existing target cache to fetch.</p>
+  <p><strong>Symbol and text retrieval.</strong> When a request names or describes a function, a symbol index can fetch it as a unit. Tree-sitter finds function and class spans, BM25 or an embedding model ranks them, and the loader takes whole spans. Text retrieval instead ranks single pages with BM25 or Qwen3-Embedding, optionally followed by Qwen3-Reranker-8B.</p>
+  <p><strong>Loading into vLLM.</strong> Our KV connector marks the selected tokens as computed and writes their KV into the request's blocks with the attention backend's cache-update kernel. If the context holds <em>L</em> tokens and the loader supplies <em>S</em>, a small engine patch adds <em>L</em>&minus;<em>S</em> to each new token's position. The question starts at position <em>L</em>, as it would with the full context, and the stored keys need no further rotation. Eight threads gather pages into two pinned buffers, and the loader moves 16 pages at a time while the threads gather the next batch.</p>
+  <p><strong>Loading into SGLang.</strong> Our backend uses SGLang's existing storage interface and registers the compacted sequence under the engine's page hashes. On the GPU it moves a key from original position <em>p</em> to compact position <em>c</em> by applying R(<em>c</em>&minus;<em>p</em>) to the stored key R(<em>p</em>)<em>k</em>, which gives R(<em>c</em>)<em>k</em>. The question starts at position <em>S</em>.</p>
+  <p><strong>End to end.</strong> The draft and the target run as two vLLM engines in one process on the same GPU. A FlashAttention hook sums the draft's attention during generation. On the serving workload, its selected pages overlap by 94&ndash;97% on average with the top pages from our offline Transformers scorer. Both engines load KV asynchronously from pinned host memory while scheduling continues, and a preempted request reloads its pages when it resumes.</p>
 
-  <h2>Three selectors</h2>
-  <p>The selector must work before the target reads any KV, so it cannot use the target's own attention. Index-KV uses three selectors.</p>
-  <p><strong>A small draft model of the same family.</strong> The draft keeps its own cached copy of the whole context, which is much smaller than the target's. Qwen2.5-Coder-1.5B stores 28 KiB per token against the 7B target's 56 KiB. For each request the draft reads its cache, generates 8 tokens, and ranks pages by the attention those steps paid to them. Eight tokens are enough. Against 48 generated tokens the difference at 10% is +0.2 points and not significant. The draft has to be capable enough, though. A 0.5B draft scores 39.4 at 10%, below plain BM25 at 43.7.</p>
-  <p><strong>A symbol index.</strong> Tree-sitter parses the repository into functions and classes with exact spans. An embedding model (Qwen3-Embedding-0.6B) matches the request against the symbols, and the loader takes the pages that hold the chosen symbols. It runs no model over the context.</p>
-  <p><strong>Text retrieval.</strong> BM25, or Qwen3-Embedding-8B with Qwen3-Reranker-8B, scores pages directly.</p>
-  <p>The results below support a simple rule. When the request is a natural-language description, such as "find the function that does X", the symbol index is enough. When the request is code or agent state, such as the next line or the next tool call, the draft is the selector to use. Its lead is wide on agent steps; on completion it is small and not significant against the best retriever.</p>
-
-  <h2>Positions matter, and re-rotation fixes them</h2>
-  <p>Stored keys carry rotary position information. Packing the selected pages together without fixing the keys breaks the model almost completely.</p>
+  <h3>Positions must stay consistent</h3>
+  <p>Both loaders keep the question's positions consistent with the keys. Packing the original keys together and starting the question at <em>S</em> breaks that consistency.</p>
   <figure>
     <div id="fig-positions"></div>
-    <figcaption>Figure 3. RepoQA, share of functions reproduced at similarity of at least 0.8, with 10% of pages. 57 questions, BM25 symbol index, Qwen2.5-Coder-7B on one A30. With only 57 questions, a tie means no difference was detectable on this small set. The dashed line is the whole context at 75.4.</figcaption>
+    <figcaption>Figure 6. Position handling on 57 RepoQA functions. Qwen2.5-Coder-7B, one A30, 10% budget. Both consistent conventions reproduce 71.9% of functions. Compacting positions without rotating the keys gives 10.5%. The dashed line is the whole context at 75.4.</figcaption>
   </figure>
-  <p>True positions and compact positions with re-rotated keys both score 71.9. Packing without re-rotation scores 10.5. The two working layouts tie, which is why SGLang can use compact positions without an engine change.</p>
 
-  <h2>Quality</h2>
-  <h3>Code completion</h3>
-  <p>The main quality test is Long Code Arena project-level completion. The model sees a repository and must write the next line, which uses a function or class defined elsewhere in the repository. The metric is exact match of the first generated line.</p>
-  <figure>
-    <div id="fig-lca"></div>
-    <figcaption>Figure 4. Long Code Arena project-level completion, exact match of the first line, by share of pages loaded. 414 questions over 127 contexts, Qwen2.5-Coder-7B on one A30, draft page orders computed in HF transformers. The dashed line is the whole context at 48.8. The fixed region alone scores 25.6.</figcaption>
-  </figure>
-  <p>On this set, the 8-token 1.5B draft scores 47.6 at 10% against 48.8 for the whole context. The paired difference is -1.2 with an interval of [-3.8, +1.6], so it is not significant here. The strongest text retrieval we ran, Qwen3-Embedding-8B with its 8B reranker, scores 44.9, and BM25 pages score 43.7. LLMLingua-2, given the same token budget, scores 26.1. That is below random pages at 28.3, because deleting tokens breaks code.</p>
-  <p>Selectors that score pages with the target's own attention do better, but they need the whole target cache on the GPU, so they cannot decide what to load. They mark the upper bound a pre-load selector aims for. SnapKV scores summed per page reach 47.8, 49.5 and 49.3 at 5%, 10% and 20%, and Quest reaches 44.4, 47.1 and 48.6. SnapKV pages score above the eight-token draft at 5% and 10%. Quest stays below it at all three budgets.</p>
-  <div class="callout">
-    <p><strong>The quality caveat.</strong> A second set of 291 questions (contexts up to 40K tokens, 53 repositories) scored the draft inside vLLM, the way the served system does. There, 10% costs a significant 4.1 points at 7B (46.7 vs 50.9, interval [-7.7, -0.7]). The HF-scored orders on the same set reach 48.1 (-2.7, not significant). At 14B, 10% scores 47.8 against 52.6 (-4.8, interval [-8.1, -1.1], significant), and 20% scores 50.2 (-2.4, interval [-5.6, +1.2], not significant). At 32B, 10% scores 41.2 against 45.7 (-4.5, significant), and 20% scores 44.0 (-1.7, not significant).</p>
-    <p>So for Qwen2.5-Coder targets, 10% of the pages costs about 4-5 exact-match points. At 20% we see no significant difference, but these tests do not show equivalence. Qwen3-32B is the exception. It shows +2.1 points (not significant) at both 10% and 20%, but against a weak whole-context reference of 30.9, so it says little either way.</p>
-  </div>
+  <h2>When does selection pay?</h2>
+  <p>Take a request for an <em>L</em>-token context whose KV must come from storage. Let <em>k</em><sub>T</sub> and <em>k</em><sub>D</sub> be the bytes of KV per token for the target and the draft. Restoring the full target cache moves <em>k</em><sub>T</sub><em>L</em> bytes. With a draft, Index-KV moves <em>k</em><sub>D</sub><em>L</em> bytes for the draft and (<em>b</em>+<em>f</em>)<em>k</em><sub>T</sub><em>L</em> for the target. The ratio to a full transfer is &rho; = <em>b</em> + <em>f</em> + <em>k</em><sub>D</sub>/<em>k</em><sub>T</sub>.</p>
+  <p>At <em>b</em> = 0.10 and <em>f</em> = 0.02, a symbol index or text retriever moves 12% of the target cache. The 1.5B draft adds 28 KiB per token, which raises the ratio to 27% for the 14B target (192 KiB per token) and 23% for the 32B target (256 KiB per token). At a 20% budget the ratios rise to 37% and 33%.</p>
+  <p>Transfer volume alone does not predict latency. The target attends to (<em>b</em>+<em>f</em>)<em>L</em> context tokens while it processes the question, but the draft still attends to all <em>L</em> tokens and generates eight more. At idle, the time the target saves must cover the draft's 0.28&ndash;0.32 s. Larger targets make that trade more favorable. In our runs <em>k</em><sub>D</sub>/<em>k</em><sub>T</sub> &le; 0.15 at 14B and 32B.</p>
+  <p>Memory follows the same logic. For distinct contexts of equal length, selection cuts the target's prefix memory per request by a factor of 1/(<em>b</em>+<em>f</em>). For <em>k</em> requests sharing one prefix, private views use less memory than one full copy only if <em>k</em>(<em>b</em>+<em>f</em>) &lt; 1. At a 10% budget that allows up to eight views, and at 20% four. This comparison leaves out the draft pool and the question and answer KV. Selection is therefore most attractive when requests span several repositories. The <a href="simulator.html">simulator</a> lets you move these inputs.</p>
 
-  <h3>Agent histories</h3>
-  <p>Agents are the workload that motivates the design. We replayed 160 cut points from 80 OpenHands trajectories in the SWE-Hero dataset (CC BY 4.0), over 67 repositories, with histories of 16-44K tokens. At each cut point the 7B model reads the history and proposes the next tool call. The metric is whether that call (tool, command and path) equals the call the same 7B model makes from the full history.</p>
-  <figure>
-    <div id="fig-agents"></div>
-    <figcaption>Figure 5. Agent replay, share of cut points where the next tool call matches the full-history call of the same model, by share of the history loaded. 160 cut points, Qwen2.5-Coder-7B on one A30.</figcaption>
-  </figure>
-  <p>The draft keeps the next action in 37.5% of cases at 10% and 52.5% at 20%. The strongest embedding model keeps it in 10.6% and 24.4%. Adding the 8B reranker does not help (6.2% and 21.9%). BM25 and recency do worse still. As a resident upper bound, SnapKV pages keep the action in 33.8%, 50.0%, 59.4% and 65.6% of cases at 10%, 20%, 30% and 50%, which beats the draft from 30% up. Observation masking, which keeps the system prompt, the issue and the newest turns, starts at zero because the system prompt and the issue already use the 10% budget, and reaches 48.1% at half the history, where the draft reaches 61.3%.</p>
-  <p>The pattern holds at 14B. On 103 cut points with histories up to 38K tokens and a 96-token draft, the draft keeps the action in 39.8%, 57.3% and 64.1% of cases at 10%, 20% and 30%, against 10.7%, 27.2% and 30.1% for BM25.</p>
-  <p>This is a fidelity test, not a task-success test. It checks one step against the model's own full-history choice. Even at 30%, the action still changes in more than 40% of cases at 7B (36% at 14B).</p>
-
-  <h3>Function lookup</h3>
-  <p>RepoQA asks the model to find and reproduce a function from a natural-language description. With 444 questions over 46 repositories, the symbol index at 10% reproduces 66.2% of functions, against 61.3% for the whole context, a significant difference. A shorter, focused context likely helps the model here.</p>
-  <p>The unit of selection also matters. Choosing whole pages beat choosing tokens per attention head. With the same SnapKV scores summed per page, whole pages beat per-head SnapKV by +11.2 points at 5% (interval [+4.4, +18.6], 223 questions). A likely reason is that a function must stay contiguous for the model to copy it.</p>
-
-  <h3>Stored KV versus re-prefilled text</h3>
-  <p>One could load the same pages as text and prefill them again. On Long Code Arena in vLLM (351 questions, 10%), stored KV scores 48.4 and re-prefilled text 47.0 (+1.4, not significant). On completion we see no significant difference between stored pages and re-prefilled text, and the stored pages skip the prefill.</p>
-  <p>RepoQA is different. The answer is a verbatim copy of a whole function, and there re-prefilled text beats stored KV by 5-7 points. Re-encoding only the top-ranked unit as text on top of the KV pages recovers most of the gap, 62.8 against 63.1 for all text at 10%.</p>
-
-  <h3>Contexts larger than the GPU pool</h3>
-  <p>On the large split of Long Code Arena (237 questions over 80 contexts of up to 120K tokens), the whole context scores 45.6 and the 1.5B draft (48 tokens, orders computed in HF transformers) also scores 45.6 at 10%. Keeping the newest 10% instead loses 13.8 points on the contexts above 97K tokens.</p>
-
-  <h2>Serving, given a page list</h2>
-  <p>The first serving question isolates the target path. The page lists are computed beforehand, and every mode gets the same 4.1 GiB KV pool on an A30. This shows what the loader and the smaller footprint buy, without the selector's cost.</p>
-  <div class="table-wrap">
-  <table>
-    <caption class="byline">Table 1. NVIDIA A30 24 GB, vLLM 0.30, Qwen2.5-Coder-7B, 24 requests over 24 contexts of up to 48K tokens, 4.1 GiB KV pool in every mode, page lists computed beforehand.</caption>
-    <thead><tr><th>Mode</th><th class="num">Idle TTFT p50 (s)</th><th class="num">Burst of 24 (req/s)</th></tr></thead>
-    <tbody>
-      <tr><td>Selected pages (Index-KV)</td><td class="num">0.137</td><td class="num">4.00</td></tr>
-      <tr><td>vLLM native CPU offload, whole contexts</td><td class="num">0.259</td><td class="num">1.68*</td></tr>
-      <tr><td>Our own whole-context load</td><td class="num">0.398</td><td class="num">not shown</td></tr>
-      <tr><td>Same pages re-prefilled as text</td><td class="num">0.663</td><td class="num">1.33</td></tr>
-      <tr><td>Recompute</td><td class="num">7.38</td><td class="num">0.134</td></tr>
-    </tbody>
-  </table>
-  </div>
-  <p class="byline">* Every A30 offload burst on this page (1.68 here, 1.22 at 14B and 1.70 in the concurrency waves) ran after a latency pass in the same engine and reused cached question blocks, which favours the baseline. All numbers in this section exclude the selector's time.</p>
-  <p>Selected pages keep 15.5 requests resident against 2.1 for whole contexts, and decode at 19.2 ms per token against 21.3. The same page lists through SGLang, with no engine change, give 0.203 s against 0.276 s for SGLang's own host tier at idle, 2.92 against 0.90 req/s in a burst, and 20.4 against 30.9 ms per token. A 14B AWQ target with a 9.0 GiB pool over 10 contexts gives 0.193 against 0.413 s and 3.73 against 1.22* req/s.</p>
-  <p>The gap grows with load. In waves of 16 concurrent requests at 7B, selected pages serve 3.53 req/s against 1.70* for offload (2.1x), with a median TTFT of 1.46 s against 3.17 s. At 2 concurrent requests, offload has the lower TTFT (0.20 against 0.25 s), because two whole contexts still fit.</p>
-  <p>Two regimes stand out. The first is a 32B AWQ model on a 24 GB GPU. Whole contexts do not fit next to the weights, so half the weights move to host memory, and decoding takes 399.7 ms per token with a 3.20 s TTFT and 0.083 req/s. Selected pages keep all weights on the GPU and decode at 40.7 ms per token with a 0.55 s TTFT and 1.05 req/s, a 9.8x faster decode.</p>
-  <p>The second is contexts that exceed host memory. On 81 contexts of up to 120K tokens with a 4.8 GiB pool, selected pages serve all 232 requests at 0.48 s TTFT and 2.19 req/s. Whole-context modes admit only 88 of the 232. On those 88, the whole-context KV is 111 GiB against 56 GiB of host buffers, and requests arrive in round-robin order. Selected pages take 0.43 s to the first token. vLLM's offload takes 18.4 s and SGLang's host cache 30.0 s, because both fall back to recompute. Our own whole-context load from the same NVMe store takes 1.81 s.</p>
-
-  <h2>End to end, with the draft on the same GPU</h2>
-  <p>The numbers above leave out the selector. A draft model costs GPU time and memory, so the honest test runs the draft and the target together. We ran Qwen2.5-Coder-1.5B and the target in one process on one A100-PCIE 40 GB. The draft scores pages by its attention inside vLLM while it generates 8 tokens, and the target then loads the chosen pages. The baseline is vLLM's native CPU offload of whole contexts, given the same device memory as the composed system's peak. Each burst uses a fresh offload engine with new questions, and each burst runs 3 times.</p>
+  <h2>End to end on one A100</h2>
+  <p>Every A100 timing includes the full cost of selection. The draft and the target use fixed KV pools of 4.1 and 6.0 GiB. We sized the GPU pool of vLLM's native CPU offloading to match Index-KV's measured peak device memory as closely as we could, which gave 13.77 GiB at 14B, 15.30 GiB at 32B and 14.96 GiB at Qwen3-32B. Each serving set has two questions per repository, with 12 repositories at 14B and 11 at 32B. We measure idle TTFT one request at a time. For throughput, we submit all 22&ndash;24 requests together and repeat each burst three times, and the spread is below 5%. Each baseline burst starts in a fresh engine with the repository contexts already in its CPU buffer and the questions unseen.</p>
+  <p>At a 20% budget, median idle TTFT falls from 0.902 to 0.747 s at 14B and from 1.517 to 1.203 s at 32B. Burst throughput rises by 43% and 33%. With the same draft and a Qwen3-32B target, TTFT falls from 1.703 to 1.269 s and throughput rises by 40%.</p>
   <figure>
     <div id="fig-ttft"></div>
-    <figcaption>Figure 6. Idle time to first token, median, composed draft and target against vLLM native CPU offload at equal device memory. One A100-PCIE 40 GB, 22-24 requests per configuration. A bar marks a range over repeated runs. Lower is better.</figcaption>
+    <figcaption>Figure 7. Median idle TTFT on one 40 GB A100, Index-KV with its draft against vLLM CPU offloading. Lower is better.</figcaption>
   </figure>
   <figure>
     <div id="fig-burst"></div>
-    <figcaption>Figure 7. Burst throughput, composed draft and target against vLLM native CPU offload at equal device memory. One A100-PCIE 40 GB, bursts of 22-24 requests, 3 repetitions. A bar marks the range over repetitions. Higher is better.</figcaption>
+    <figcaption>Figure 8. Burst throughput on one 40 GB A100, bursts of 22&ndash;24 requests repeated three times. A bar marks the range over repetitions. Higher is better.</figcaption>
   </figure>
-  <p>From 14B up, the composed system is faster at idle (1.21x to 1.48x) and in bursts (1.33x to 1.72x). A 14B target at 10% shows the largest burst gain, 1.36-1.37 against 0.79 req/s. The newer Qwen3-32B with the same Qwen2.5-Coder draft shows the same pattern, though its quality reference is weak (see the caveat above). At 7B the composed system wins bursts (1.27-1.33x) but loses at idle, 0.386-0.404 s against 0.283 s.</p>
-  <div class="callout">
-    <p><strong>Disclosures for these figures.</strong> They cover one GPU type and one workload. The bursts have 22-24 requests, which is not an arrival-rate sweep. The ratios have no confidence interval, since the 3 repetitions replay the same requests (their spread is under 5%). 10% of pages costs about 4-5 exact-match points, as shown above. The 7B runs use 24 contexts with 1 question each, and the 14B and 32B runs use 11-12 contexts with 2 questions each. The offload baseline reuses a context's question prefix across its 2 questions, and the composed system does not. "Equal memory" holds within -474 to +782 MiB. The composed system also keeps the draft's page stores in host memory, which adds 11-50% to its host footprint.</p>
-  </div>
+  <p><strong>Choosing a budget.</strong> We measured quality separately on 291 questions across 53 repositories with the same in-engine draft. At 20%, exact match went from 52.6% to 50.2% at 14B and from 45.7% to 44.0% at 32B. Qwen3-32B, whose full-context score is 30.9%, gained 2.1 points. All three intervals include zero. A 10% budget raised throughput to 1.53&ndash;1.72&times; the baseline, but the two Qwen2.5 targets lost 4.5&ndash;4.8 points, both significant. We therefore favor 20% for these targets.</p>
+  <p><strong>Cost of the draft.</strong> The draft takes 0.28&ndash;0.32 s across targets, and page selection takes 5&ndash;6 ms. Loading the selected pages and processing the question takes the target 0.37&ndash;0.45 s at 14B and 0.84&ndash;0.99 s at 32B. In each case the target saves enough time to cover the draft.</p>
+  <p><strong>Throughput under load.</strong> Smaller views leave room for more requests, and each question attends to fewer tokens. To test whether overlapping the two engines explains the gain, we ran them at the same time in separate processes. At 32B, throughput barely changed (0.742&ndash;0.748 against 0.753&ndash;0.756 requests/s). With GPU prefix caching alone at the same memory budget, the 32B pool held just one full context. A hit took 0.746 s and a miss 19.7 s, which gave 0.098 requests/s in a burst.</p>
 
-  <h2>When it does not pay</h2>
-  <p>At 7B and idle, Index-KV is slower than vLLM's offload. A whole 7B context is small enough that offload copies it back quickly, and the draft's own pass takes longer than the copy it saves. The draft's cache is 28 KiB per token against the target's 56 KiB, so the draft moves a large share of what it saves. The gain shows up only when requests compete for the pool, or when the target is large enough that its whole context is expensive to move.</p>
-    <p>Sharing is the other limit. When many requests run against the same context at once, one shared whole prefix on the GPU can beat many private views. If <em>m</em> requests share a context and each view holds a share <em>b</em> + <em>f</em> of it, private views use less memory only while <em>m</em>(<em>b</em> + <em>f</em>) &lt; 1. The <a href="simulator.html">simulator</a> shows this crossover.</p>
-  
-  <h2>Limitations</h2>
+  <h2>Which selector, when</h2>
+  <p>We compared selectors on the A30 with offline rankings. Some requests describe the information they need. For others, the selector must infer what matters from code or agent history.</p>
+  <h3>Code completion</h3>
+  <p>In Long Code Arena project-level completion, the model sees a repository and the code before the cursor and predicts the next line. On 414 questions across 127 repository contexts, full-context exact match was 48.8%. The 1.5B draft reached 46.1%, 47.6% and 49.8% at budgets of 5%, 10% and 20%. At 10%, its difference from the full context was &minus;1.2 points (95% CI [&minus;3.8, +1.6]). The strongest page retriever reached 44.9%, BM25 43.7% and random selection 28.3%. SnapKV, which needs the target cache resident, scored 49.5%, 1.9 points above the draft.</p>
+  <figure>
+    <div id="fig-lca"></div>
+    <figcaption>Figure 9. Next-line exact match on 414 Long Code Arena questions. Qwen2.5-Coder-7B, one A30. The 1.5B draft generates eight tokens. Retrieval uses Qwen3-Embedding-8B and Qwen3-Reranker-8B. SnapKV pages use the full resident target cache. The dashed line is the whole context at 48.8.</figcaption>
+  </figure>
+  <p>A short draft is enough. At 10%, generating 48 tokens gave 47.3% with the 1.5B draft and 47.1% with the 3B draft, while eight tokens from the smaller draft gave 47.6%.</p>
+
+  <h3>Agent replay</h3>
+  <p>We replayed 160 steps from 80 OpenHands trajectories across 67 repositories. For each step we compare the next tool call with the one produced from the full 16K&ndash;44K-token history. At 7B and a 10% budget, the draft preserves 37.5% of calls, 3.5&times; the 10.6% of the best retriever, Qwen3-Embedding-8B. SnapKV preserves 33.8%, BM25 8.8% and recency 3.1%. Observation masking spends the budget on the system prompt and the issue and preserves no calls.</p>
+  <figure>
+    <div id="fig-agents"></div>
+    <figcaption>Figure 10. Agreement with the full history on the next tool, command and path. 160 steps, Qwen2.5-Coder-7B, one A30, offline selection. The draft generates eight tokens. SnapKV pages use the full resident target cache.</figcaption>
+  </figure>
+  <p>At 14B, where the draft generates 96 tokens, it preserves 39.8%, 57.3% and 64.1% of calls at 10%, 20% and 30% across 103 steps with histories of up to 38K tokens. BM25 preserves 10.7%, 27.2% and 30.1%. This test measures agreement on one step. A different call could still complete the task.</p>
+
+  <h3>Explicit requests</h3>
+  <p>When a request says what it wants, retrieval is enough. At a 10% budget on RepoQA, the symbol index with Qwen3-Embedding-0.6B reproduces 66.2% of functions, against 61.3% for the full context and 60.8% for the 3B draft. The paired gain over the full context is 5.0 points (95% CI [+0.2, +9.4]). Ranking pages instead of symbols with the same embedding gives 61.7%.</p>
+  <p>On NarrativeQA at 10%, the 3B draft and reranked retrieval score about the same (29.7% against 28.7%, paired difference +1.0 point, 95% CI [&minus;1.9, +3.4]), and BM25 scores 24.9%. Retrieval cuts KV traffic by skipping the draft's cache load. It also skips draft decoding, though embedding and reranking still take time.</p>
+  <p>Page boundaries also help keep code contiguous. On 223 RepoQA questions at 5%, summing SnapKV scores by page improved function reproduction over per-head token selection by 11.2 points (95% CI [+4.4, +18.6]).</p>
+
+  <h3>Larger targets</h3>
+  <p>At 14B and a 10% budget, full-context exact match was 53.9% on 152 questions with contexts of up to 32K tokens. The draft reached 52.0%, the reranker 50.7% and BM25 43.4%. Only the BM25 loss was significant. At 32B, exact match went from 44.0% to 40.4% on 109 questions, and the paired interval includes zero.</p>
+
+  <h2>Serving from page lists on the A30</h2>
+  <p>These A30 timings exclude selection, because both engines get precomputed page lists. At 7B and 14B, all modes within each engine use the same KV pool.</p>
+  <div class="table-wrap">
+  <table>
+    <caption class="byline">Table 1. vLLM on one A30, Qwen2.5-Coder-7B, 24 Long Code Arena requests, 4.1 GiB KV pool in every mode, page lists precomputed.</caption>
+    <thead><tr><th>Mode</th><th class="num">Idle TTFT p50 (s)</th><th class="num">Burst (req/s)</th><th class="num">Resident</th></tr></thead>
+    <tbody>
+      <tr><td>Index-KV pages, 10%</td><td class="num">0.137</td><td class="num">4.00</td><td class="num">15.5</td></tr>
+      <tr><td>vLLM CPU offload</td><td class="num">0.259</td><td class="num">1.68</td><td class="num">2.1</td></tr>
+      <tr><td>Our whole-context load</td><td class="num">0.398</td><td class="num">1.07</td><td class="num">2.1</td></tr>
+      <tr><td>Pages as text</td><td class="num">0.663</td><td class="num">1.33</td><td class="num">15.5</td></tr>
+      <tr><td>Recompute</td><td class="num">7.383</td><td class="num">0.13</td><td class="num">2.1</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p><strong>Loading selected pages.</strong> At 7B, loading a 10% selection in vLLM cuts median TTFT from 0.259 to 0.137 s and raises throughput from 1.68 to 4.00 requests/s over CPU offloading. Throughput rises from 0.90 to 2.92 requests/s in SGLang at 7B and from 1.22 to 3.73 requests/s in vLLM at 14B.</p>
+  <p><strong>Reusing KV versus reading text.</strong> Given the same pages, vLLM at 7B serves 4.00 requests/s from stored KV and 1.33 requests/s when it prefills the text again. On 351 questions at 10%, exact match is 48.4% for KV and 47.0% for text, and the difference is not significant.</p>
+  <p><strong>Concurrency.</strong> In waves of <em>c</em> requests, vLLM offloading levels off near 1.7 requests/s once two full contexts fill the pool. At <em>c</em> = 16, selected pages sustain 3.53 requests/s, 2.1&times; the baseline, with a median TTFT of 1.46 s against 3.17 s.</p>
+  <p><strong>Keeping weights resident.</strong> The 32B weights take 18.2 GiB on the A30, which leaves room for 14,208 KV tokens. Serving full contexts required offloading half the weights, which grew the pool to 33,536 tokens. Decoding took 399.7 ms per token with our full-context loader and 40.7 ms with selected pages and resident weights. The 9.8&times; gap reflects the change in where the weights live. Burst throughput rose from 0.083 to 1.05 requests/s.</p>
+  <p><strong>When contexts exceed host memory.</strong> For contexts of up to 120K tokens, vLLM serves all 232 requests from page lists at 2.19 requests/s, with a median TTFT of 0.48 s. Only 88 requests fit the 4.8 GiB pool with full contexts. Their KV takes 111 GiB, more than the 56 GiB host buffers, so in round-robin order the misses force recomputation. For those 88 requests, median TTFT falls from 18.4 to 0.43 s in vLLM and from 30.0 to 0.56 s in SGLang, speedups of 43&times; and 54&times;. With both loaders reading the same NVMe store, vLLM takes 1.81 s for full contexts and 0.43 s for selected pages, a 4.2&times; speedup.</p>
+  <figure>
+    <div id="fig-beyond"></div>
+    <figcaption>Figure 11. Median idle TTFT on 88 Long Code Arena requests served in round-robin order, whose full KV exceeds the host buffer. Qwen2.5-Coder-7B, one A30, selection excluded.</figcaption>
+  </figure>
+  <p>Quality holds at these lengths. On a separate set of 237 questions, the draft and the full context both reach 45.6% exact match. Keeping only the most recent 10% loses 13.8 points on contexts longer than 97K tokens.</p>
+
+  <h2>When requests share a prefix</h2>
+  <p>A repository can be worth caching over its lifetime even if few requests use it at the same time. Our end-to-end bursts contain two requests per repository. If many requests use the same repository at once, one shared prefix can take less memory than their private views, and a GPU cache hit also avoids the cost of restoring the prefix. The memory crossover therefore does not by itself predict when a shared prefix will deliver higher throughput. The gains we report depend on both the draft's cost and the chance to share a resident prefix.</p>
+  <p>Each model prefills a context once and writes its pages. With a 1.5B draft, the second store adds 11&ndash;15% to the target's storage footprint at 14B and 32B, and repeated requests amortize that work. Both loaders accept the same page lists. One draft serves two model generations, Qwen2.5-Coder and Qwen3, because they tokenize our contexts identically.</p>
+
+  <h2>Scope and limitations</h2>
   <ul>
-    <li>For Qwen2.5-Coder targets, quality costs about 4-5 exact-match points at 10% of the pages. At 20% we found no significant loss, but did not show equivalence.</li>
-    <li>The end-to-end measurement covers one GPU type and one workload, with bursts rather than an arrival-rate sweep.</li>
-    <li>The agent results measure agreement with the model's own next step, not whether the agent solves the task.</li>
-    <li>Selectors that use the target's own attention (SnapKV pages) score above the draft at low budgets, but need the whole cache resident. Closing that gap before loading is open.</li>
-    <li>On verbatim function copying (RepoQA), re-prefilled text beats stored KV by 5-7 points unless the top unit is re-encoded.</li>
-    <li>The draft must share the target's tokenizer and family. All models here are Qwen2.5-Coder or Qwen3.</li>
-    <li>Page stores take disk and, for the composed system, extra host memory for the draft's stores.</li>
+    <li>We measure closed-loop bursts on one GPU with static contexts.</li>
+    <li>Agent replay measures agreement on single tool calls. It leaves open how often an agent completes the task.</li>
+    <li>A 10% budget cost the two Qwen2.5 targets 4.5&ndash;4.8 exact-match points, both significant. At 20% no change was significant.</li>
+    <li>Selectors that use the target's own attention, such as SnapKV, need the target cache resident. They score slightly above the draft on code completion.</li>
+    <li>Serving more requests per GPU lowers inference cost and energy, but omitted pages change some outputs and agent actions. Deployments should validate the budget on their own workloads.</li>
   </ul>
 
+  <h2>Future work</h2>
+  <p><strong>Sharing sparse KV pages.</strong> Take two requests for the same repository. Beyond the fixed region, one selects pages (3, 4, 7) and the other (3, 5, 7). Their lists diverge after page 3, yet both need the same KV for page 7. Because our vLLM loader keeps original positions, it could index GPU blocks by model, context snapshot and original page number. If the first request's pages were still resident, the second could share the immutable blocks for pages 3 and 7 and fetch only page 5. The target would then hold four distinct pages beyond the fixed region across both requests, down from six private copies. Each request would still need a draft pass and private KV for its question and answer. To measure the benefit, we would track how many selected bytes are already resident, counting the fixed region separately.</p>
+  <p><strong>Reusing selections across turns.</strong> Consecutive agent steps share much of their history. Updating the previous selection step by step could amortize the draft's 0.28&ndash;0.32 s cost. The hard part is recognizing when a new observation changes which parts of the history matter.</p>
+
   <h2>Reproduce it</h2>
-  <p>The code, the experiment scripts and the exact commands are in the repository at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>. Start with its README. The quality runs and the target-path serving runs used one NVIDIA A30 24 GB with 128 GB of RAM and a 1.6 TB NVMe drive. The composed runs used one NVIDIA A100-PCIE 40 GB. The A30 runs used vLLM 0.30, SGLang 0.5.23, transformers 5.22 and torch 2.14 with CUDA 13.2 wheels. The A100 runs used vLLM 0.30.</p>
-  <p>For a feel of the memory arithmetic, try the <a href="simulator.html">back-of-the-envelope simulator</a>.</p>
+  <p>The code and step-by-step instructions are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>. The end-to-end runs used one NVIDIA A100 PCIe (40 GB). The offline quality and page-list serving runs used one NVIDIA A30 (24 GB) with two AMD EPYC 7302 CPUs, 128 GB of host memory and a 1.6 TB NVMe drive. Both machines ran vLLM 0.30. The A30 machine also ran SGLang 0.5.23, Transformers 5.22 and PyTorch 2.14. The targets are Qwen2.5-Coder-7B-Instruct in BF16, its 14B and 32B variants with AWQ weights, and Qwen3-32B-AWQ in non-thinking mode, with YaRN beyond 32K tokens. On prose, Llama-3.1-8B-Instruct is the target and Llama-3.2-3B-Instruct the draft. We pair results by question and report 95% bootstrap intervals clustered by repository or context. A difference is significant when its interval excludes zero.</p>
 </article>
 </main>
 <footer class="site-footer">
-  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
+  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim, University of Michigan. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
 </footer>
 <script src="assets/data.js"></script>
 <script src="assets/charts.js"></script>

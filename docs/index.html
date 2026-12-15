@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Index-KV: index-guided selection over a persistent KV cache</title>
-<meta name="description" content="Index-KV loads only the KV pages a selector names for each request over a shared long context.">
+<meta name="description" content="Index-KV stores a full prefill as KV pages and loads only the pages a small draft model chooses for each request.">
 <meta name="author" content="Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -22,7 +22,8 @@
   <h1>Everything Everywhere, Not All at Once</h1>
   <p class="subtitle">Index-guided selection over a persistent KV cache</p>
   <p class="byline">Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim, University of Michigan</p>
-  <p class="pitch">Many requests read the same long context, such as a code repository or an agent's history. Index-KV prefills that context once into 64-token KV pages on NVMe, and for each request it loads only the pages a cheap selector names, so more requests fit on the GPU at a measured cost in answer quality.</p>
+  <p class="pitch">A coding assistant revisits the same repositories across many tasks, but the GPU still needs room for every active context. Index-KV prefills each context once and stores its KV as 64-token pages in host memory or on NVMe. For each request, a small draft model generates eight tokens, and the target loads only the pages those tokens attend to most, plus a small fixed region.</p>
+  <p>This site summarizes our report, <a href="https://github.com/thedhruvrawat/index-kv"><cite>Everything Everywhere, Not All at Once: Index-Guided Selection over a Persistent KV Cache</cite></a>.</p>
   <div class="buttons">
     <a class="button primary" href="blog.html">Read the blog post</a>
     <a class="button" href="simulator.html">Try the simulator</a>
@@ -32,7 +33,7 @@
   <figure class="wide">
 <svg class="diagram" viewBox="0 0 760 280" role="img" aria-labelledby="dgm-title dgm-desc" xmlns="http://www.w3.org/2000/svg">
   <title id="dgm-title">Index-KV overview</title>
-  <desc id="dgm-desc">Offline, each shared context is prefilled once and stored as 64-token KV pages at their original positions on NVMe. Per request, a selector names pages before the target reads any KV, and the loader moves only those pages plus a small fixed region into vLLM or SGLang.</desc>
+  <desc id="dgm-desc">Offline, the target and the draft each prefill a shared context once and store its KV as 64-token pages at their original positions in host memory or on NVMe. Per request, a selector chooses pages before the target reads any of its stored KV, and the loader moves only those pages plus a small fixed region into vLLM or SGLang.</desc>
   <defs>
     <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" class="arrowhead"/>
@@ -44,10 +45,10 @@
   <text x="110" y="78" font-size="12" text-anchor="middle" class="t2">repository or agent history</text>
   <rect x="280" y="32" width="200" height="64" rx="8" class="box"/>
   <text x="380" y="58" font-size="14" text-anchor="middle" font-weight="600">Prefill once</text>
-  <text x="380" y="78" font-size="12" text-anchor="middle" class="t2">target model, full context</text>
+  <text x="380" y="78" font-size="12" text-anchor="middle" class="t2">target and draft, full context</text>
   <rect x="550" y="32" width="200" height="64" rx="8" class="box-hi"/>
-  <text x="650" y="58" font-size="14" text-anchor="middle" font-weight="600">Page store (NVMe)</text>
-  <text x="650" y="78" font-size="12" text-anchor="middle" class="t2">64-token pages, true positions</text>
+  <text x="650" y="58" font-size="14" text-anchor="middle" font-weight="600">Page store</text>
+  <text x="650" y="78" font-size="12" text-anchor="middle" class="t2">host memory or NVMe</text>
   <line x1="210" y1="64" x2="276" y2="64" class="arrow" marker-end="url(#ah)"/>
   <line x1="480" y1="64" x2="546" y2="64" class="arrow" marker-end="url(#ah)"/>
   <text x="10" y="150" font-size="13" class="t2">Per request</text>
@@ -56,11 +57,11 @@
   <text x="90" y="218" font-size="12" text-anchor="middle" class="t2">question or next step</text>
   <rect x="205" y="162" width="170" height="80" rx="8" class="box-hi"/>
   <text x="290" y="188" font-size="14" text-anchor="middle" font-weight="600">Selector</text>
-  <text x="290" y="207" font-size="12" text-anchor="middle" class="t2">draft model, symbol</text>
-  <text x="290" y="223" font-size="12" text-anchor="middle" class="t2">index or retrieval</text>
+  <text x="290" y="207" font-size="12" text-anchor="middle" class="t2">draft, symbol index,</text>
+  <text x="290" y="223" font-size="12" text-anchor="middle" class="t2">or text retrieval</text>
   <rect x="410" y="162" width="160" height="80" rx="8" class="box-hi"/>
   <text x="490" y="188" font-size="14" text-anchor="middle" font-weight="600">Loader</text>
-  <text x="490" y="207" font-size="12" text-anchor="middle" class="t2">named pages plus</text>
+  <text x="490" y="207" font-size="12" text-anchor="middle" class="t2">selected pages plus</text>
   <text x="490" y="223" font-size="12" text-anchor="middle" class="t2">fixed region only</text>
   <rect x="605" y="162" width="145" height="80" rx="8" class="box"/>
   <text x="677" y="198" font-size="14" text-anchor="middle" font-weight="600">Engine</text>
@@ -69,40 +70,46 @@
   <line x1="375" y1="202" x2="406" y2="202" class="arrow" marker-end="url(#ah)"/>
   <line x1="570" y1="202" x2="601" y2="202" class="arrow" marker-end="url(#ah)"/>
   <path d="M650 96 L650 130 L490 130 L490 158" class="arrow" marker-end="url(#ah)"/>
-  <text x="572" y="124" font-size="11" text-anchor="middle" class="t2">read only named pages</text>
-  <text x="290" y="266" font-size="11" text-anchor="middle" class="t2">chooses pages before the target reads any KV</text>
+  <text x="572" y="124" font-size="11" text-anchor="middle" class="t2">read only selected pages</text>
+  <text x="290" y="266" font-size="11" text-anchor="middle" class="t2">chooses pages before the target reads its stored KV</text>
 </svg>
 
-    <figcaption>The design. The selector is a small draft model of the same family, a tree-sitter symbol index, or text retrieval. vLLM gets the pages at their true positions through a RoPE offset. SGLang gets them at compact positions with re-rotated keys, through its HiCache storage interface, with no engine change.</figcaption>
+    <figcaption>The design. The selector is a small draft model that tokenizes the context like the target, a Tree-sitter symbol index, or text retrieval. vLLM gets the pages at their original positions through a position offset. SGLang gets them through its existing storage interface, at compact positions with re-rotated keys.</figcaption>
   </figure>
 
-  <h2>Three measured results</h2>
+  <h2>Measured results</h2>
   <div class="cards">
     <section class="card" aria-labelledby="c1">
-      <div class="label" id="c1">Admission</div>
-      <div class="big">15.5 vs 2.1</div>
-      <p>requests resident in the same 4.1 GiB KV pool, selected pages vs whole contexts.</p>
-      <p class="fine">Hardware. One A30 24 GB, vLLM 0.30, Qwen2.5-Coder-7B, 24 requests over contexts up to 48K tokens, page lists computed beforehand, so the selector's time is excluded.</p>
+      <div class="label" id="c1">End to end, selection included</div>
+      <div class="big">17&ndash;25% and 33&ndash;43%</div>
+      <p>lower median idle time to first token and higher burst throughput than vLLM CPU offloading at a 20% page budget, at comparable GPU memory.</p>
+      <p class="fine">One 40 GB A100, vLLM 0.30, Long Code Arena. Targets Qwen2.5-Coder-14B, Qwen2.5-Coder-32B and Qwen3-32B with a 1.5B draft. Exact match changes by &minus;2.4 to +2.1 points on 291 questions, none significant.</p>
     </section>
     <section class="card" aria-labelledby="c2">
-      <div class="label" id="c2">End to end, draft and target on one GPU</div>
-      <div class="big">1.37x and 1.72x</div>
-      <p>faster idle time to first token and higher burst throughput than vLLM's native CPU offload with about the same device memory, for a 14B AWQ target at 10% of pages.</p>
-      <p class="fine">Hardware. One A100 40 GB, bursts of 22-24 requests. At 7B and idle the composed system is slower (0.70-0.73x). Device memory matched within -474 to +782 MiB, no confidence interval on the ratios. 10% of pages costs about 4-5 exact-match points.</p>
+      <div class="label" id="c2">Agent replay</div>
+      <div class="big">37.5% vs 10.6%</div>
+      <p>of agent steps where the next tool call matches the full history at a 10% budget, for the draft and for the best retriever.</p>
+      <p class="fine">One A30, Qwen2.5-Coder-7B, 160 steps from 80 OpenHands trajectories, offline selection.</p>
     </section>
     <section class="card" aria-labelledby="c3">
-      <div class="label" id="c3">Contexts beyond host memory</div>
-      <div class="big">0.43 s vs 18.4 s</div>
-      <p>time to first token for selected pages vs vLLM offload when 111 GiB of whole-context KV meets 56 GiB of host buffers. The whole-context tiers fall back to recompute.</p>
-      <p class="fine">Hardware. One A30, Qwen2.5-Coder-7B, the 88 of 232 requests that whole-context modes admit, round-robin order. SGLang's host cache took 30.0 s. Page lists computed beforehand, so the selector's time is excluded.</p>
+      <div class="label" id="c3">Explicit requests</div>
+      <div class="big">66.2% vs 61.3%</div>
+      <p>of RepoQA functions reproduced by a symbol index at a 10% budget, against the whole context.</p>
+      <p class="fine">One A30, Qwen2.5-Coder-7B, 444 questions. The paired gain is 5.0 points (95% CI [+0.2, +9.4]).</p>
+    </section>
+    <section class="card" aria-labelledby="c4">
+      <div class="label" id="c4">Contexts beyond host memory</div>
+      <div class="big">43&times; and 54&times;</div>
+      <p>faster median time to first token than vLLM offloading (18.4 to 0.43 s) and SGLang's host tier (30.0 to 0.56 s) when 111 GiB of KV meets 56 GiB of host buffers.</p>
+      <p class="fine">One A30, Qwen2.5-Coder-7B, 88 requests in round-robin order. Page lists precomputed, so selection is excluded.</p>
     </section>
   </div>
   <div class="callout">
-    <strong>The cost.</strong> On code completion, loading 10% of pages costs about 4-5 exact-match points against the whole context for Qwen2.5-Coder targets at 7B, 14B and 32B. Loading 20% is not significantly different from the whole context, though that is not a proof of equivalence. Selectors that use the target's own attention need the whole cache resident and still tie or beat the draft. The <a href="blog.html">blog post</a> gives the details, the baselines that win, and the case where Index-KV does not pay.
+    <strong>The cost.</strong> A 10% budget raised throughput to 1.53&ndash;1.72&times; the baseline, but the two Qwen2.5 targets lost 4.5&ndash;4.8 exact-match points, both significant, so we favor 20%. The draft takes 0.28&ndash;0.32 s per request, and when many requests use one repository at once, one shared prefix can take less memory than their private views and avoids a restore. The <a href="blog.html">blog post</a> gives the details.
   </div>
 </main>
 <footer class="site-footer">
-  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
+  Index-KV by Dhruv Rawat, Donna Pham, Toby Buckfire and Hongkwon Kim, University of Michigan. Code and reproduction steps are at <a href="https://github.com/thedhruvrawat/index-kv">github.com/thedhruvrawat/index-kv</a>.
 </footer>
 </body>
 </html>
